@@ -373,6 +373,8 @@ def retime(ass: str, wav: str, dry: int) -> int:
 
     na: int = 0
     nb: int = 0
+    nh: int = 0
+    nt: int = 0
     j: int = 0
     while j < nraw:
         st: float = float_array_ref(raw_s, j)
@@ -437,6 +439,81 @@ def retime(ass: str, wav: str, dry: int) -> int:
             ne = en + 0.65
         if ne < ns + 0.4:
             ne = ns + 0.4
+        # 段内首末发声点修剪：Whisper 常把大段静音/配乐并进同一段（见过 18~24s 的段），
+        # 字幕就会提前好几秒蹦出来；尾部也会拖很久。按段内真正的发声区间再裁一遍。
+        i0: int = int(round(ns / HOP))
+        if i0 < 0:
+            i0 = 0
+        i1: int = int(round(ne / HOP))
+        if i1 > nfr - 1:
+            i1 = nfr - 1
+        # 段内相对门限：环境声/配乐常常刚过全局阈值，光看全局阈值切不干净（实测
+        # 有整段提前 3 秒以上的），这里再用段内峰值 -18dB 复查一遍，并要求连续 50ms。
+        pk: float = 0.0
+        kk = i0
+        while kk <= i1:
+            x: float = float_array_ref(e2, kk)
+            if x > pk:
+                pk = x
+            kk = kk + 1
+        tin: float = pk / 64.0
+        if tin < thr2:
+            tin = thr2
+        f0: int = -1
+        f1: int = -1
+        kk = i0
+        while kk <= i1:
+            ok: int = 1
+            kx: int = kk
+            while kx < kk + 5:
+                if kx > i1 or float_array_ref(e2, kx) < tin:
+                    ok = 0
+                    kx = kk + 5
+                else:
+                    kx = kx + 1
+            if ok == 1:
+                if f0 < 0:
+                    f0 = kk
+                break
+            kk = kk + 1
+        # 收声点要求更长的连续发声（150ms）：段尾常有一个孤立的噪声尖峰/气口，
+        # 按 50ms 判会把段尾一直拖到它上面（长段挂屏十几秒的元凶）。
+        kk = i1
+        while kk >= i0:
+            ok = 1
+            kx = kk
+            while kx < kk + 15:
+                if kx > i1 or float_array_ref(e2, kx) < tin:
+                    ok = 0
+                    kx = kk + 15
+                else:
+                    kx = kx + 1
+            if ok == 1:
+                f1 = kk + 14
+                if f1 > i1:
+                    f1 = i1
+                break
+            kk = kk - 1
+        if f0 >= 0:
+            hs: float = float(f0) * HOP - LEAD
+            he2: float = float(f1) * HOP + TAIL
+            if hs > ns + 0.12:
+                ns = hs
+                nh = nh + 1
+            if he2 < ne - 0.30:
+                ne = he2
+                nt = nt + 1
+            lim_n: float = 1.0e9
+            if j + 1 < nraw:
+                lim_n = float_array_ref(raw_s, j + 1) - 0.02
+            if ne - ns < 0.70:
+                ne = ns + 0.70
+                if ne > lim_n:
+                    ne = lim_n
+                    if ne - ns < 0.50 and ns > st - 0.30:
+                        ns = ne - 0.50
+                        if ns < st - 0.30:
+                            ns = st - 0.30
         float_array_set(fs, j, ns)
         float_array_set(fe, j, ne)
         if abs(ns - st) > 0.1:
@@ -491,7 +568,8 @@ def retime(ass: str, wav: str, dry: int) -> int:
               " [" + float_fixed(dmin, 2) + "," + float_fixed(dmax, 2) + "]  终点位移 " +
               float_fixed(se / float(nraw), 3))
         print("  起点挪动 >0.1s: " + string_of_int(na) + " 段   终点 >0.1s: " +
-              string_of_int(nb) + " 段   段间重叠 " + string_of_int(ov) + " 处")
+              string_of_int(nb) + " 段   起点内裁 " + string_of_int(nh) + " 段   终点内裁 " +
+              string_of_int(nt) + " 段   段间重叠 " + string_of_int(ov) + " 处")
 
     if dry == 1:
         print("dry-run：未写回")
