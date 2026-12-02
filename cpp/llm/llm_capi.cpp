@@ -500,12 +500,6 @@ struct DialogueRow {
   double end = 0;
 };
 
-void EmitRow(const DialogueRow& r, const std::string& trans, std::string& events) {
-  if (trans.empty() || trans == r.src)
-    events += r.prefix + r.original + "\n";
-  else
-    events += r.prefix + r.original + "\\N" + trans + "\n";
-}
 
 // 标记组的提示词：这些行是**同一个句子被切开的片段**，
 // 必须整句连贯地译，再按片段边界切成同样条数，
@@ -541,6 +535,66 @@ bool HasCjk(const std::string& s) {
   for (const auto& ch : Utf8Split(s))
     if (IsCjkWord(Utf8Decode(ch))) return true;
   return false;
+}
+
+// ---------------- 折行：长句按显示宽度折行 ----------------
+// 1920 宽、字号 46 时一行理论上放得下约 40 个汉字，但贴满屏很难读，
+// 惯例是每行控制在 20 出头；超出就折行，最多 3 行（再多宁可略挤）。
+// 阈值可用 SUB_WRAP_CN / SUB_WRAP_EN 调（cells：汉字 2、ASCII 1）。
+int CellOf(const std::string& ch) { return Utf8Decode(ch) < 0x80 ? 1 : 2; }
+
+// 按字面 "\N" 切成多行（原文里可能有 Whisper 自带的换行）
+std::vector<std::string> SplitLiteralN(const std::string& text) {
+  std::vector<std::string> out;
+  size_t p = 0;
+  for (;;) {
+    size_t q = text.find("\\N", p);
+    if (q == std::string::npos) { out.push_back(text.substr(p)); break; }
+    out.push_back(text.substr(p, q - p));
+    p = q + 2;
+  }
+  return out;
+}
+
+// 单行 → 若干行：行数按宽度算（内容长就多一行，最多 3 行），
+// 切点沿用 SplitByWeights（优先句末标点 > 句读标点 > 空格，尽量均分）。
+std::vector<std::string> WrapOneLine(const std::string& line, int max_cells) {
+  int cells = 0;
+  for (const auto& ch : Utf8Split(line)) cells += CellOf(ch);
+  int k = (cells + max_cells - 1) / max_cells;
+  if (k < 1) k = 1;
+  if (k > 3) k = 3;              // 三行还装不下就让它略挤，别再往上堆
+  if (k == 1) return std::vector<std::string>(1, line);
+  std::vector<size_t> w((size_t)k, 1);   // 等分
+  return SplitByWeights(line, w);
+}
+
+// 中文行按「cells」算（一个汉字 2）；英文行按字符算。
+std::string WrapAssText(const std::string& text) {
+  int cn_max = EnvInt("SUB_WRAP_CN", 44);   // 22 个汉字
+  int en_max = EnvInt("SUB_WRAP_EN", 52);   // 52 个字符
+  std::vector<std::string> lines = SplitLiteralN(text);
+  std::vector<std::string> out;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    int maxc = HasCjk(lines[i]) ? cn_max : en_max;
+    std::vector<std::string> w = WrapOneLine(lines[i], maxc);
+    for (size_t j = 0; j < w.size(); ++j)
+      if (!w[j].empty()) out.push_back(w[j]);
+  }
+  std::string r;
+  for (size_t i = 0; i < out.size(); ++i) {
+    if (i) r += "\\N";
+    r += out[i];
+  }
+  return r;
+}
+
+void EmitRow(const DialogueRow& r, const std::string& trans, std::string& events) {
+  std::string orig = WrapAssText(r.original);
+  if (trans.empty() || trans == r.src)
+    events += r.prefix + orig + "\n";
+  else
+    events += r.prefix + orig + "\\N" + WrapAssText(trans) + "\n";
 }
 
 // 目标语言是不是中文（决定「译文里必须出现汉字」这条硬检查）
