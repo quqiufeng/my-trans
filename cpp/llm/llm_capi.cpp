@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -471,6 +472,8 @@ std::string BuildPrompt(const std::string& target_name, const std::string& text)
   return p;
 }
 
+std::string CleanTranslation(std::string t);
+
 std::string TranslateOne(const std::string& text, const std::string& target_name,
                            double temperature = 0.0) {
   json payload;
@@ -485,7 +488,8 @@ std::string TranslateOne(const std::string& text, const std::string& target_name
   try {
     json j = json::parse(resp);
     if (!j.contains("choices") || j["choices"].empty()) return "";
-    return SanitizeAssText(j["choices"][0]["message"]["content"].get<std::string>());
+    return CleanTranslation(
+        SanitizeAssText(j["choices"][0]["message"]["content"].get<std::string>()));
   } catch (const std::exception&) {
     return "";
   }
@@ -620,33 +624,116 @@ bool BadTranslation(const std::string& src, const std::string& trans,
 
 std::string TranslateOneChecked(const std::string& text, const std::string& target_name);
 
-std::string BuildMarkPrompt(const std::string& target_name, int n,
-                            const std::string& block) {
+// ---------------- 逐行对齐翻译（id 一一对应）----------------
+// 旧做法：整段拼成一句 → 按原文字数比例回切。回切只在字/标点缝上动手，
+// 却不知道译文里哪一截对应原文哪一行，一遇语序调换就整组错位（这正是
+// 「译文串行/半句留白」的根源）。现在改成：原文以 [{id,text}] 送模型，
+// 用 llama-server 的 JSON Schema 约束解码强制输出同 id 的译文数组，
+// 回来按 id 查表即可，任何错位都不可能发生（合了/漏了会直接过不了校验）。
+
+// 去掉模型可能加的 ```json 围栏
+std::string StripCodeFence(std::string s) {
+  std::string t = Trim(s);
+  if (t.rfind("```", 0) != 0) return t;
+  size_t nl = t.find('\n');
+  if (nl == std::string::npos) return t;
+  t = t.substr(nl + 1);
+  size_t f = t.rfind("```");
+  if (f != std::string::npos) t = t.substr(0, f);
+  return Trim(t);
+}
+
+std::string BuildBatchPrompt(const std::vector<std::string>& srcs,
+                             const std::vector<std::string>& context,
+                             const std::string& target_name) {
   std::string p =
-      "下面每行开头的编号是字幕行号（共 " + std::to_string(n) +
-      " 行，有的行是同一句被切开的片段）。请结合整段上下文译成 " + target_name +
-      "，逐行对应输出：每行一个编号 [i] 加该行译文，行数与编号必须与原文完全一致，"
-      "不要合并或拆分行，不要重复整句意思。";
-  p += "\n\n" + block;
+      "You are a professional subtitle translator. Translate every subtitle "
+      "line below into " + target_name + ".\n"
+      "Rules:\n"
+      "1. Each item is one subtitle shown on screen. Translate each item exactly "
+      "once; never merge two items, never split one item into two, never drop or "
+      "reorder items. Some items are only a fragment of a sentence that "
+      "continues in the next item: translate the fragment as that fragment, do "
+      "not pull the next item's words into it.\n"
+      "2. Give exactly one translation per item. Never write alternatives, "
+      "explanations, notes, brackets such as (or ...) or （或……）, and never "
+      "repeat or quote the source text.\n"
+      "3. Prefer the natural wording whose clause order follows the source, so "
+      "each line matches what is being spoken at that moment.\n"
+      "4. Each translation should be about as short as the source line, so it "
+      "can be read in the same screen time; meaning still comes before "
+      "length.\n"
+      "5. Use the punctuation of the target language and no line breaks inside "
+      "one item.\n"
+      "6. Answer with JSON only: {\"translations\":[{\"id\":<id>,\"text\":<text>}]} "
+      "keeping every id.\n";
+  if (!context.empty()) {
+    p += "\n<context>\nThe lines before this batch, for reference only. "
+         "Do not translate or output them.\n";
+    for (size_t i = 0; i < context.size(); ++i)
+      p += "- " + context[i] + "\n";
+    p += "</context>\n";
+  }
+  p += "\n<material>\n";
+  json arr = json::array();
+  for (size_t i = 0; i < srcs.size(); ++i)
+    arr.push_back({{"id", (int)(i + 1)}, {"text", srcs[i]}});
+  p += arr.dump();
+  p += "\n</material>\n";
   return p;
 }
 
-// 带行号标记的整组翻译：整组原文一次性送模型（上下文完整），
-// 每行前缀 "[n] " 让模型逐行输出同号译文，从而天然逐行对齐；
-// 模型若丢标记/合并行，则返回空，由上层判断是否退回原路径。
-std::string TranslateBlock(const std::string& block, const std::string& target_name,
-                           int n, double temperature = 0) {
+json BatchSchema(int n) {
+  json ids = json::array();
+  for (int i = 1; i <= n; ++i) ids.push_back(i);
+  json item = {
+      {"type", "object"},
+      {"properties", {{"id", {{"type", "integer"}, {"enum", ids}}},
+                      {"text", {{"type", "string"}, {"minLength", 1}}}}},
+      {"required", json::array({"id", "text"})},
+      {"additionalProperties", false}};
+  json arr = {{"type", "array"},
+              {"minItems", n},
+              {"maxItems", n},
+              {"items", item}};
+  json schema = {{"type", "object"},
+                 {"properties", {{"translations", arr}}},
+                 {"required", json::array({"translations"})},
+                 {"additionalProperties", false}};
+  return {{"type", "json_schema"},
+          {"json_schema",
+           {{"name", "subtitle_translations"}, {"strict", true}, {"schema", schema}}}};
+}
+
+// 服务器不支持 response_format（老版本）时降级成「纯提示要 JSON」，只试一次。
+bool g_schema_ok = true;
+
+std::string Chat(std::string prompt, double temperature, json schema) {
   json payload;
   payload["model"] = Model();
-  payload["messages"] = json::array(
-      {{{"role", "user"}, {"content", BuildMarkPrompt(target_name, n, block)}}});
+  payload["messages"] = json::array({{{"role", "user"}, {"content", prompt}}});
   payload["max_tokens"] = 2048;
   payload["temperature"] = temperature;
+  if (g_schema_ok && !schema.is_null()) payload["response_format"] = schema;
 
   std::string resp;
   if (!HttpPost(BaseUrl().base + "/chat/completions", payload.dump(), resp)) return "";
+  if (EnvInt("SUB_DEBUG", 0) != 0) {
+    FILE* df = std::fopen("/tmp/llm_raw.log", "ab");
+    if (df) {
+      std::fprintf(df, "--- PROMPT\n%s\n--- RESP\n%s\n", prompt.c_str(), resp.c_str());
+      std::fclose(df);
+    }
+  }
   try {
     json j = json::parse(resp);
+    if (j.contains("error")) {
+      if (payload.contains("response_format")) {
+        g_schema_ok = false;   // 老服务器：关掉 schema 再来一次
+        return Chat(prompt, temperature, json());
+      }
+      return "";
+    }
     if (!j.contains("choices") || j["choices"].empty()) return "";
     return j["choices"][0]["message"]["content"].get<std::string>();
   } catch (const std::exception&) {
@@ -654,55 +741,220 @@ std::string TranslateBlock(const std::string& block, const std::string& target_n
   }
 }
 
-// 从带 "[n]" 标记的输出里取出第 n 行译文（n 从 1 开始）。
-// 模型可能把多行并到某一行、或丢标记，因此按「标记出现顺序」切段，
-// 缺号的那几行留空，由上层判断是否采用。
-std::vector<std::string> SplitByMarkers(const std::string& raw, int n,
-                                        const std::vector<std::string>& src) {
-  std::vector<std::string> out(n);
-  // 模型常先把原文整段回显一遍再翻译，标记会出现两轮：
-  // 先收集所有标记出现位置，取「最后一轮按 1..n 递增、且段数够」的那一轮。
-  struct Hit { size_t pos; int idx; };
-  std::vector<Hit> hits;
-  for (int i = 1; i <= n; ++i) {
-    std::string tag = "[" + std::to_string(i) + "]";
-    for (size_t p = raw.find(tag); p != std::string::npos; p = raw.find(tag, p + 1))
-      hits.push_back({p, i});
+std::string ReplaceAll(std::string s, const std::string& from, const std::string& to) {
+  size_t p = 0;
+  while ((p = s.find(from, p)) != std::string::npos) {
+    s.replace(p, from.size(), to);
+    p += to.size();
   }
-  std::stable_sort(hits.begin(), hits.end(),
-                   [](const Hit& a, const Hit& b) { return a.pos < b.pos; });
-  // 找最后一轮从 1 开始、严格递增的序列
-  size_t best = 0;
-  bool found = false;
-  for (size_t i = 0; i < hits.size(); ++i) {
-    if (hits[i].idx != 1) continue;
-    size_t j = i, want = 1;
-    while (j < hits.size() && hits[j].idx == want) { ++j; ++want; }
-    if ((int)(want - 1) >= n) { best = i; found = true; }  // 取最后一轮完整的
+  return s;
+}
+
+
+// 模型偶尔把 JSON 片段漏进译文字符串里（…，id":2 / …，id”:2），剪掉尾巴
+static bool QuoteBytes(const std::string& s, size_t i, size_t* len) {
+  unsigned char c = (unsigned char)s[i];
+  if (c == '"' || c == '\'' || c == ' ' || c == '\t') { *len = 1; return true; }
+  if (c == 0xE2 && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x80 &&
+      ((unsigned char)s[i + 2] == 0x9C || (unsigned char)s[i + 2] == 0x9D)) {
+    *len = 3;
+    return true;
   }
-  if (!found) return out;
-  for (int i = 0; i < n; ++i) {
-    size_t b = hits[best + i].pos + std::string("[" + std::to_string(i + 1) + "]").size();
-    size_t e = raw.size();
-    for (size_t h = best + i + 1; h < hits.size(); ++h) {
-      std::string t2 = "[" + std::to_string(hits[h].idx) + "]";
-      size_t q = hits[h].pos;
-      if (hits[h].idx <= n && q > b) { e = q; break; }
-      (void)t2;
+  if (c == 0xEF && i + 2 < s.size() && (unsigned char)s[i + 1] == 0xBC &&
+      ((unsigned char)s[i + 2] == 0x82 || (unsigned char)s[i + 2] == 0x9B)) {
+    *len = 3;
+    return true;
+  }
+  return false;
+}
+
+std::string StripJsonTail(std::string t) {
+  size_t cut = std::string::npos;
+  for (size_t i = 0; i + 1 < t.size(); ++i) {
+    if (!((t[i] == 'i' || t[i] == 'I') && (t[i + 1] == 'd' || t[i + 1] == 'D'))) continue;
+    size_t j = i + 2, l;
+    while (j < t.size() && QuoteBytes(t, j, &l)) j += l;
+    if (j >= t.size() || t[j] != ':') continue;
+    ++j;
+    while (j < t.size() && (t[j] == ' ' || QuoteBytes(t, j, &l))) j += (t[j] == ' ' ? 1 : l);
+    if (j < t.size() && t[j] >= '0' && t[j] <= '9') cut = i;
+  }
+  if (cut == std::string::npos) return t;
+  t = t.substr(0, cut);
+  std::vector<std::string> ch = Utf8Split(t);
+  while (!ch.empty()) {
+    unsigned int c = Utf8Decode(ch.back());
+    if (c == ',' || c == 0xFF0C || c == '"' || c == 0x201D || c == 0x201C || c == ':' ||
+        c == 0xFF1A || c == '{' || c == '}' || c == ' ')
+      ch.pop_back();
+    else
+      break;
+  }
+  t.clear();
+  for (auto& c : ch) t += c;
+  return Trim(t);
+}
+
+// 去掉译文中任何位置的解释性括注：（即…）（也就是…）
+std::string StripExplainParen(std::string t) {
+  for (size_t p = 0; p < t.size();) {
+    size_t b = t.find("（即", p);
+    size_t b2 = t.find("（也就是", p);
+    size_t b3 = t.find("(即", p);
+    size_t open = std::min(b == std::string::npos ? t.size() : b,
+                           std::min(b2 == std::string::npos ? t.size() : b2,
+                                    b3 == std::string::npos ? t.size() : b3));
+    if (open >= t.size()) break;
+    size_t e = t.find("）", open);
+    if (e == std::string::npos) e = t.find(")", open);
+    if (e == std::string::npos || e - open > 240) { p = open + 3; continue; }
+    t.erase(open, e - open + 3);
+    p = open;
+  }
+  return Trim(t);
+}
+
+// 译文清洗：模型常附赠「（或：…）」这类并列译法、行首「译文：」、整句引号。
+// 这些留在屏幕上就是噪声，统一在这里剥掉；剥完为空的由 BadTranslation 兜底。
+std::string CleanTranslation(std::string t) {
+  // 1) 括号内的并列译法：（或……）(or …)（亦可……）
+  static const char* brackets[][2] = {
+      {"（或", "）"}, {"(or ", ")"}, {"（也可", "）"}, {"（亦可", "）"},
+      {"（另一种", "）"}, {"(or,", ")"},
+  };
+  for (auto& bp : brackets) {
+    for (;;) {
+      size_t p = t.find(bp[0]);
+      if (p == std::string::npos) break;
+      size_t q = t.find(bp[1], p);
+      if (q == std::string::npos) break;
+      t.erase(p, q - p + std::strlen(bp[1]));
     }
-    std::string seg = Trim(SanitizeAssText(raw.substr(b, e - b)));
-    seg = Trim(std::string(seg.c_str()));  // 去掉行首换行/冒号残留
-    while (!seg.empty() && (seg[0] == '\n' || seg[0] == ':' || seg[0] == '\r' ||
-                            seg[0] == ' '))
-      seg.erase(0, 1);
-    // 段内可能还带「翻译：」之类的引导词与换行残留
-    size_t nl = seg.find('\n');
-    if (nl != std::string::npos && seg.find('\n', nl + 1) != std::string::npos)
-      seg = Trim(seg.substr(0, nl));
-    if (i < (int)src.size() && seg == Trim(src[i])) seg.clear();  // 原文回显不算译文
-    out[i] = seg;
   }
-  return out;
+  // 2) 行内「或：」/「也可译作：」之后的部分直接砍掉
+  static const char* cuts[] = {"（或：", "或：", "也可以译", "另一种译法", "译文："};
+  for (const char* c : cuts) {
+    size_t p = t.find(c);
+    if (p != std::string::npos && p > 0) t = t.substr(0, p);
+    else if (p == 0) t = t.substr(std::strlen(c));
+  }
+  t = StripJsonTail(t);
+  t = StripExplainParen(t);
+  // 2.6) 模型偶尔给译文加解释性括注：……（即让股价暴跌）→ 只留正文
+  for (int guard = 0; guard < 3; ++guard) {
+    size_t e = t.find_last_of("）)");
+    if (e == std::string::npos || e + ((t[e] & 0x80) ? 3 : 1) < t.size()) break;
+    size_t b = t.find_last_of("（(");
+    if (b == std::string::npos || b >= e) break;
+    std::string inner = t.substr(b + ((t[b] & 0x80) ? 3 : 1), e - b);
+    if (inner.find("即") == std::string::npos && inner.find("也就是") == std::string::npos &&
+        inner.find("意为") == std::string::npos && inner.find("意思是") == std::string::npos &&
+        inner.find("表示") == std::string::npos && inner.find("指的是") == std::string::npos)
+      break;
+    t = Trim(t.substr(0, b));
+    std::vector<std::string> ch = Utf8Split(t);
+    if (!ch.empty()) {
+      unsigned int c = Utf8Decode(ch.back());
+      if (c == ',' || c == 0xFF0C || c == 0x3001 || c == ';' || c == 0xFF1B)
+        t = Trim(t.substr(0, t.size() - ch.back().size()));
+    }
+  }
+  // 3) 模型爱在句尾/句中乱甩日式引号（「」「」），字幕里是纯噪声
+  //    「」「 这种反向成对，或句尾孤零零一个 」”，一律剪掉。
+  t = ReplaceAll(t, "」「", "");
+  t = ReplaceAll(t, "』『", "");
+  for (;;) {   // 句尾多余的收引号
+    std::vector<std::string> ch = Utf8Split(t);
+    if (ch.empty()) break;
+    unsigned int c = Utf8Decode(ch.back());
+    if (c == 0x300D || c == 0x300F || c == 0x201D || c == '"' || c == '}' ||
+        c == ']' || c == '{' || c == '[' || c == ',' || c == ';' || c == ':') {
+      t = Trim(t.substr(0, t.size() - ch.back().size()));
+      continue;
+    }
+    break;
+  }
+  for (;;) {   // 句首没有配对的起引号
+    std::vector<std::string> ch = Utf8Split(t);
+    if (ch.empty()) break;
+    unsigned int c = Utf8Decode(ch.front());
+    if (c == 0x300C || c == 0x300E || c == 0x201C || c == '"' || c == '{' ||
+        c == '[' || c == ',') {
+      t = Trim(t.substr(ch.front().size()));
+      continue;
+    }
+    break;
+  }
+  // 4) 收尾的孤立括号
+  t = Trim(t);
+  while (!t.empty()) {
+    unsigned int c = Utf8Decode(Utf8Split(t).back());
+    if (c == '(' || c == 0xFF08 || c == ',' || c == 0xFF0C || c == ' ') {
+      t = Trim(t.substr(0, t.size() - Utf8Split(t).back().size()));
+    } else break;
+  }
+  return Trim(t);
+}
+
+// 一次带 id 的批量翻译；成功返回 true 且 got 与 srcs 一一对应。
+bool TranslateBatchOnce(const std::vector<std::string>& srcs,
+                        const std::vector<std::string>& context,
+                        const std::string& target_name, double temperature,
+                        std::vector<std::string>& got) {
+  int n = (int)srcs.size();
+  std::string raw = Chat(BuildBatchPrompt(srcs, context, target_name), temperature,
+                         BatchSchema(n));
+  if (raw.empty()) return false;
+  std::string body = StripCodeFence(raw);
+
+  std::map<int, std::string> by_id;
+  bool parsed = false;
+  try {
+    json j = json::parse(body);
+    if (j.contains("translations") && j["translations"].is_array()) {
+      for (const auto& it : j["translations"]) {
+        if (!it.contains("id") || !it.contains("text")) continue;
+        int id = it["id"].is_number() ? it["id"].get<int>()
+                                      : std::atoi(it["id"].get<std::string>().c_str());
+        std::string t = it["text"].is_string() ? it["text"].get<std::string>() : "";
+        by_id[id] = CleanTranslation(SanitizeAssText(t));
+      }
+      parsed = true;
+    }
+  } catch (const std::exception&) {
+    parsed = false;
+  }
+  // 解析不出来就认输（返回 false → 重发/退化逐行）。
+  // 绝不做「正则抠 id」的抢救：模型偶尔会吐出裸引号把 JSON 撑破，
+  // 硬抠出来的半截文本会把相邻行的话串到这一行上，比空着更糟。
+  if (!parsed) return false;
+
+  // 校验：条数、id 齐不齐、重复、空、原文回显
+  got.assign(n, std::string());
+  std::set<std::string> seen;
+  for (int i = 0; i < n; ++i) {
+    auto it = by_id.find(i + 1);
+    if (it == by_id.end()) return false;
+    const std::string& t = it->second;
+    if (BadTranslation(srcs[i], t, target_name)) return false;
+    if (t.find("}]}") != std::string::npos || t.find("{\"id\"") != std::string::npos ||
+        t.find("\"text\"") != std::string::npos || t.find("\"translations\"") != std::string::npos)
+      return false;                            // JSON 骨架漏进译文
+    std::string k = NormKey(t);
+    if (k.empty()) return false;
+    if (!seen.insert(k).second && NormKey(srcs[i]) != k) return false;  // 两行译重了
+    got[i] = t;
+  }
+  return true;
+}
+
+// 前几句原文只作上下文参考（不译、不输出）。字幕是顺时的，
+// 翻译第 N 批时带着前 SUB_CONTEXT 句，代词指代/省略主语才不会译飞。
+std::vector<std::string> g_context;
+void PushContext(const std::string& s) {
+  g_context.push_back(s);
+  int keep = EnvInt("SUB_CONTEXT", 3);
+  while ((int)g_context.size() > keep) g_context.erase(g_context.begin());
 }
 
 // 单行翻译 + 质量兜底：不合格就换温度重试一次，仍不合格返回空
@@ -722,30 +974,14 @@ void ProcessGroup(const std::vector<DialogueRow>& g, const std::string& target_n
 
 // 逐行对应地译一段连续字幕：整段带 [i] 一次性送模型（上下文完整、逐行不错位）。
 // 返回 false 表示这批没译好，交给上层兜底。
-bool TranslateMarked(const std::vector<DialogueRow>& g, const std::string& target_name,
-                     std::vector<std::string>& got) {
-  std::vector<std::string> srcs;
-  std::string block;
-  for (const auto& r : g) {
-    if (r.src.empty()) continue;
-    srcs.push_back(r.src);
-    block += "[" + std::to_string(srcs.size()) + "] " + r.src + "\n";
-  }
-  int n = (int)srcs.size();
-  if (n == 0) return false;
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    got = SplitByMarkers(TranslateBlock(block, target_name, n, attempt ? 0.3 : 0.0), n, srcs);
-    bool bad = false;
-    std::set<std::string> seen;
-    for (int i = 0; i < n; ++i) {
-      std::string k = NormKey(got[i]);
-      if (BadTranslation(srcs[i], got[i], target_name)) { bad = true; break; }
-      if (k.empty() || k == NormKey(srcs[i])) { bad = true; break; }  // 漏行/回显原文
-      if (!seen.insert(k).second) { bad = true; break; }              // 两行译成同一句
-    }
-    if (!bad) return true;
-  }
-  return false;
+// 组内逐行对齐：srcs 走 id 批量，失败换温度再来一次，再不行交给上层逐行退化。
+bool TranslateBatchGroup(const std::vector<std::string>& srcs,
+                         const std::vector<std::string>& context,
+                         const std::string& target_name,
+                         std::vector<std::string>& got) {
+  if (srcs.empty()) return false;
+  if (TranslateBatchOnce(srcs, context, target_name, 0.0, got)) return true;
+  return TranslateBatchOnce(srcs, context, target_name, 0.3, got);
 }
 
 void EmitGroup(const std::vector<DialogueRow>& g, const std::string& target_name,
@@ -769,17 +1005,20 @@ void EmitGroup(const std::vector<DialogueRow>& g, const std::string& target_name
 
 void ProcessGroup(const std::vector<DialogueRow>& g, const std::string& target_name,
                   std::string& events, int& count, int depth) {
-  if (g.size() == 1) {
-    const DialogueRow& r = g[0];
-    EmitRow(r, r.src.empty() ? "" : TranslateOneChecked(r.src, target_name), events);
-    ++count;
-    return;
-  }
+  if (g.empty()) return;
 
-  // ① 上下文对齐路径
-  if (EnvInt("SUB_MARK", 1) != 0 && depth < 3) {
+  std::vector<std::string> srcs;
+  for (const auto& r : g)
+    if (!r.src.empty()) srcs.push_back(r.src);
+
+  auto push_ctx = [&]() {
+    for (const auto& s : srcs) PushContext(s);
+  };
+
+  // ① 一次性 id 对齐批译
+  if (srcs.size() >= 2 && EnvInt("SUB_MARK", 1) != 0) {
     std::vector<std::string> got;
-    if (TranslateMarked(g, target_name, got)) {
+    if (TranslateBatchGroup(srcs, std::vector<std::string>(), target_name, got)) {
       size_t k = 0;
       for (const auto& r : g) {
         std::string t;
@@ -787,92 +1026,28 @@ void ProcessGroup(const std::vector<DialogueRow>& g, const std::string& target_n
         EmitRow(r, t, events);
         ++count;
       }
+      push_ctx();
       return;
     }
-    // 部分行对不上：能译的先落盘，对不上的相邻行缩成小组再走一遍（更短更不容易串行）
-    std::vector<std::string> srcs;
-    std::string block;
-    for (const auto& r : g) {
-      if (r.src.empty()) continue;
-      srcs.push_back(r.src);
-      block += "[" + std::to_string(srcs.size()) + "] " + r.src + "\n";
-    }
-    int n = (int)srcs.size();
-    std::vector<std::string> raw = SplitByMarkers(TranslateBlock(block, target_name, n), n, srcs);
-    std::vector<bool> okv(n, false);
-    std::set<std::string> seen;
-    int ok = 0;
-    for (int i = 0; i < n; ++i) {
-      std::string k = NormKey(raw[i]);
-      if (BadTranslation(srcs[i], raw[i], target_name)) continue;
-      if (k.empty() || k == NormKey(srcs[i]) || !seen.insert(k).second) continue;
-      okv[i] = true;
-      ++ok;
-    }
-    if (ok * 2 >= n) {
-      size_t k = 0;
-      size_t i = 0;
-      while (i < g.size()) {
-        if (g[i].src.empty()) {
-          EmitRow(g[i], "", events);
-          ++count;
-          ++i;
-          continue;
-        }
-        if (okv[k]) {
-          EmitRow(g[i], raw[k], events);
-          ++count;
-          ++k;
-          ++i;
-          continue;
-        }
-        size_t j = i;                       // 收集连续对不上的行
-        std::vector<DialogueRow> bad;
-        while (j < g.size() && !g[j].src.empty() && !okv[k]) {
-          bad.push_back(g[j]);
-          ++k;
-          ++j;
-        }
-        ProcessGroup(bad, target_name, events, count, depth + 1);
-        i = j;
-      }
+    // ② 整批不合格（条数不对/回显/JSON 破掉）：对半拆开各自再试。
+    //    半批更短，模型几乎不会再出错，而且两半仍各自带着上下文，
+    //    比「整组降级成逐行单译」稳得多。
+    if (depth < 3 && g.size() >= 3) {
+      size_t mid = g.size() / 2;
+      std::vector<DialogueRow> a(g.begin(), g.begin() + (long)mid);
+      std::vector<DialogueRow> b(g.begin() + (long)mid, g.end());
+      ProcessGroup(a, target_name, events, count, depth + 1);
+      ProcessGroup(b, target_name, events, count, depth + 1);
       return;
     }
   }
 
-  // 拼接整句（CJK 之间不加空格，其余加空格）
-  std::string joined;
+  // ③ 单行（或已拆到底）：带上下文单译，不合格就只留原文
   for (const auto& r : g) {
-    if (r.src.empty()) continue;
-    if (joined.empty()) { joined = r.src; continue; }
-    std::vector<std::string> a = Utf8Split(joined);
-    std::vector<std::string> b = Utf8Split(r.src);
-    bool tight = !a.empty() && !b.empty() && IsCjk(Utf8Decode(a.back())) &&
-                 IsCjk(Utf8Decode(b.front()));
-    joined += tight ? r.src : (" " + r.src);
-  }
-
-  std::string trans = joined.empty() ? "" : TranslateOne(joined, target_name);
-  if (trans.empty()) {  // 整句失败：退回逐条
-    for (const auto& r : g) {
-      EmitRow(r, r.src.empty() ? "" : TranslateOneChecked(r.src, target_name), events);
-      ++count;
-    }
-    return;
-  }
-
-  std::vector<size_t> weights;
-  for (const auto& r : g) weights.push_back(Utf8Split(r.src).size());
-  std::vector<std::string> pieces = SplitByWeights(trans, weights);
-  for (size_t i = 0; i < g.size(); ++i) {
-    std::string piece = i < pieces.size() ? pieces[i] : std::string();
-    // 回切出来的碎片同样要过质检：空的、只剩标点/括号的、原文回显的，
-    // 单独重译这一条（回切是按字数比例切的，偶尔会把括号尾巴切到别行）。
-    if (BadTranslation(g[i].src, piece, target_name))
-      piece = TranslateOneChecked(g[i].src, target_name);
-    EmitRow(g[i], piece, events);
+    EmitRow(r, r.src.empty() ? "" : TranslateOneChecked(r.src, target_name), events);
     ++count;
   }
+  push_ctx();
 }
 
 }  // namespace
@@ -908,6 +1083,7 @@ int llm_translate_ass(const char* in_ass, const char* out_ass, const char* targe
     header += lines[i] + "\n";
 
   const std::string target_name = LangName(target_lang ? target_lang : "zh");
+  g_context.clear();
 
   // 预扫描源语用字：中日韩等不分词语言默认关闭整句聚合
   int script_cjk = 0, script_latin = 0;
