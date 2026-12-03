@@ -324,6 +324,283 @@ def median_of(v: list[float], n: int) -> float:
 
 
 # ---------- 主流程 ----------
+# ---------- 长段拆分 ----------
+# 能量校正后仍很长的段（连续对白没停顿，Whisper 会吐 10~25s 单段）：
+# 一段挂十几秒、文本挤成三行。按句读把段内字数等分成 k 份（<=SPLIT_MAX 秒）。
+# 只在标点后断：主行（原话那行）必须每份都断在句读上，译文行按同一份数、
+# 同一 cells 比例就近断（汉字没有空格，退到最近字界），多行同步拆，保证
+# 每份的译文跟着自己那半句走；句子里根本没有标点（"Fuck." 挂 18s 这种）
+# 就不拆——那是时间轴该管的事，硬拆只会把话切碎。
+SPLIT_MAX: float = 7.0     # 单段时长上限（秒）
+SPLIT_PIECES: int = 3      # 一段最多拆几份
+CUT_MIN: int = 8           # 每份至少多少 cells（汉字 2 / ASCII 1）
+
+
+def cp_cells(c: int) -> int:
+    "显示宽度：ASCII 1，其余（汉字/全角）2"
+    if c < 128:
+        return 1
+    return 2
+
+
+def is_word_char(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return 1
+    if c >= 97 and c <= 122:
+        return 1
+    if c >= 48 and c <= 57:
+        return 1
+    return 0
+
+
+def brk_score(t: str, i: int, n: int) -> int:
+    "在 t[i] 之后断开的优先级：3=句末 2=句读 1=空格 0=不可断"
+    c: int = str_code_at(t, i)
+    nxt: int = 32
+    if i + 1 < n:
+        nxt = str_code_at(t, i + 1)
+    if c == 46:                                  # '.'
+        if nxt != 32:
+            return 0
+        run: int = 0
+        kk: int = i - 1
+        while kk >= 0:
+            if is_word_char(str_code_at(t, kk)) == 1:
+                run = run + 1
+                kk = kk - 1
+            else:
+                kk = -1
+        if run > 0 and run <= 2:                 # Mr. Dr. 之类缩写
+            return 0
+        return 3
+    if c == 33 or c == 63:                       # ! ?
+        return 3
+    if c == 12290 or c == 65281 or c == 65311 or c == 8230:   # 。！？…
+        return 3
+    if c == 44 or c == 59 or c == 58:            # , ; :
+        return 2
+    if c == 65292 or c == 12289 or c == 65307 or c == 65306:  # ，、；：
+        return 2
+    if c == 32:
+        return 1
+    return 0
+
+
+def word_inside(t: str, i: int, n: int) -> int:
+    "在 t[i] 之前断开会不会切开英文单词"
+    if i <= 0 or i >= n:
+        return 0
+    if is_word_char(str_code_at(t, i - 1)) == 1 and is_word_char(str_code_at(t, i)) == 1:
+        return 1
+    return 0
+
+
+def mid_nl(t: str, i: int, n: int) -> int:
+    "t[i] 是不是 \\N 的后半个（不能从这两个字符中间切）"
+    if i <= 0 or i >= n:
+        return 0
+    if str_code_at(t, i) == 78 and str_code_at(t, i - 1) == 92:
+        return 1
+    return 0
+
+
+def line_cells(t: str, a: int, b: int) -> int:
+    "t[a:b] 的显示宽度（汉字 2 / ASCII 1）"
+    cc: int = 0
+    i: int = a
+    while i < b:
+        cc = cc + cp_cells(str_code_at(t, i))
+        i = i + 1
+    return cc
+
+
+def cut_points(t: str, a: int, b: int, k: int, minc: int, punct_only: int) -> list[int]:
+    "在 t[a:b] 这一行里找 k-1 个断点，按 cells 等分；拆不开则 res[0] = -1"
+    res: list[int] = make_int_array(k + 1)
+    int_array_set(res, 0, a)
+    int_array_set(res, k, b)
+    nn: int = b - a
+    pref: list[int] = make_int_array(nn + 1)
+    int_array_set(pref, 0, 0)
+    j: int = 0
+    while j < nn:
+        int_array_set(pref, j + 1, int_array_ref(pref, j) + cp_cells(str_code_at(t, a + j)))
+        j = j + 1
+    nc: int = int_array_ref(pref, nn)
+    if nc < minc * k:
+        int_array_set(res, 0, -1)
+        return res
+    m: int = 1
+    prev: int = 0
+    while m < k:
+        tgt: float = float(nc) * float(m) / float(k)
+        best: int = -1
+        bestc: float = 0.0
+        j = prev + 1
+        while j < nn:
+            f: int = int_array_ref(pref, j)
+            if f - int_array_ref(pref, prev) >= minc and nc - f >= minc * (k - m):
+                if mid_nl(t, a + j, b) == 0 and word_inside(t, a + j, b) == 0:
+                    sc: int = brk_score(t, a + j - 1, b)
+                    cost: float = 0.0
+                    if sc >= 2:
+                        cost = abs(float(f) - tgt) - float(sc * 8)
+                    elif punct_only == 1:
+                        cost = 9999.0                # 主行只认标点
+                    else:
+                        cost = abs(float(f) - tgt) + 40.0    # 译文行退到最近字界
+                    if cost < 9000.0 and (best < 0 or cost < bestc):
+                        best = j
+                        bestc = cost
+            j = j + 1
+        if best < 0:
+            int_array_set(res, 0, -1)
+            return res
+        int_array_set(res, m, a + best)
+        prev = best
+        m = m + 1
+    return res
+
+
+def build_cuts(t: str, seps: list[int], nl: int, dom: int, k: int) -> list:
+    "每行按同一份数拆；主行（原话那行）只按标点断，译文行就近字界断"
+    cuts = py_list()
+    i: int = 0
+    while i < nl:
+        a: int = int_array_ref(seps, i * 2)
+        b: int = int_array_ref(seps, i * 2 + 1)
+        cp: list[int] = cut_points(t, a, b, k, CUT_MIN, 0)
+        if i == dom:
+            cp = cut_points(t, a, b, k, CUT_MIN, 1)
+        if int_array_ref(cp, 0) < 0:
+            return cuts
+        cuts = py_list_append(cuts, cp)
+        i = i + 1
+    return cuts
+
+
+def piece_text(t: str, a: int, b: int) -> str:
+    "取 t[a:b] 这一片文本，去掉首尾空格"
+    i: int = a
+    j: int = b
+    while i < j:
+        c: int = str_code_at(t, i)
+        if c != 32 and c != 9:
+            break
+        i = i + 1
+    while j > i:
+        c = str_code_at(t, j - 1)
+        if c != 32 and c != 9:
+            break
+        j = j - 1
+    if j <= i:
+        return ""
+    return str_slice(t, i, j)
+
+
+def emit_one(p, s: float, e: float, out):
+    "写回一条 Dialogue（时间已校正）：长段按标点拆成多段，各语言行同步拆"
+    np_: int = py_list_length(p)
+    t: str = py_list_ref(p, 9)
+    q: int = 10
+    while q < np_:
+        t = t + "," + py_list_ref(p, q)
+        q = q + 1
+    dur: float = e - s
+    # 分行：\N（反斜杠 + N）切行，记录每行 [a,b)
+    n: int = str_length(t)
+    nl: int = 0
+    seps: list[int] = make_int_array(64)
+    cells: list[int] = make_int_array(32)
+    st: int = 0
+    i: int = 0
+    while i < n:
+        if str_code_at(t, i) == 92 and i + 1 < n and str_code_at(t, i + 1) == 78:
+            int_array_set(seps, nl * 2, st)
+            int_array_set(seps, nl * 2 + 1, i)
+            int_array_set(cells, nl, line_cells(t, st, i))
+            nl = nl + 1
+            i = i + 2
+            st = i
+        else:
+            i = i + 1
+    int_array_set(seps, nl * 2, st)
+    int_array_set(seps, nl * 2 + 1, n)
+    int_array_set(cells, nl, line_cells(t, st, n))
+    nl = nl + 1
+    ref: int = int_array_ref(cells, 0)
+    k: int = 1
+    if dur > SPLIT_MAX:
+        while float(k) * SPLIT_MAX < dur and k < SPLIT_PIECES:
+            k = k + 1
+        while k > 1 and ref < CUT_MIN * k:
+            k = k - 1
+    if k < 2:
+        out = py_list_append(out, dialogue_line(p, s, e, t))
+        return out
+    dom: int = 0
+    i = 1
+    while i < nl:
+        if int_array_ref(cells, i) > int_array_ref(cells, dom):
+            dom = i
+        i = i + 1
+    kk: int = k
+    cuts = py_list()
+    got: int = 1
+    while kk > 1:
+        cuts = build_cuts(t, seps, nl, dom, kk)
+        if py_list_length(cuts) == nl:
+            got = kk
+            kk = 0
+        else:
+            kk = kk - 1
+    if got < 2:
+        out = py_list_append(out, dialogue_line(p, s, e, t))
+        return out
+    # 按主行的 cells 比例分配时长
+    refc: list[int] = py_list_ref(cuts, dom)
+    tot: int = int_array_ref(refc, got) - int_array_ref(refc, 0)
+    m: int = 0
+    cur: float = s
+    while m < got:
+        w: int = int_array_ref(refc, m + 1) - int_array_ref(refc, m)
+        share: float = 0.0
+        if tot > 0:
+            share = dur * float(w) / float(tot)
+        s0: float = cur
+        e0: float = e
+        if m < got - 1:
+            e0 = s0 + share
+            if e0 > e - 0.3:
+                e0 = e - 0.3
+            if e0 < s0 + 0.3:
+                e0 = s0 + 0.3
+            cur = e0 + 0.02
+        piece: str = ""
+        li: int = 0
+        while li < nl:
+            cp: list[int] = py_list_ref(cuts, li)
+            sub: str = piece_text(t, int_array_ref(cp, m), int_array_ref(cp, m + 1))
+            if str_length(sub) > 0:
+                if str_length(piece) > 0:
+                    piece = piece + "\\N"
+                piece = piece + sub
+            li = li + 1
+        out = py_list_append(out, dialogue_line(p, s0, e0, piece))
+        m = m + 1
+    return out
+
+
+def dialogue_line(p, s: float, e: float, text: str) -> str:
+    "拼一条 Dialogue：p[0..8] + 起止 + 文本"
+    head: str = py_list_ref(p, 0) + "," + fmt_ts(s) + "," + fmt_ts(e)
+    q: int = 3
+    while q < 9:
+        head = head + "," + py_list_ref(p, q)
+        q = q + 1
+    return head + "," + text
+
+
 def retime(ass: str, wav: str, dry: int) -> int:
     h: ptr = aw_open(wav)
     nsm: int = aw_len(h)
@@ -577,6 +854,7 @@ def retime(ass: str, wav: str, dry: int) -> int:
 
     # 第二遍：改写 Dialogue 行
     out = py_list()
+    nsp: int = 0
     k: int = 0
     i = 0
     while i < nline:
@@ -589,17 +867,9 @@ def retime(ass: str, wav: str, dry: int) -> int:
             if np_ < 10 or k >= nraw:
                 out = py_list_append(out, l)
             else:
-                head: str = py_list_ref(p, 0) + "," + fmt_ts(float_array_ref(fs, k)) + "," + fmt_ts(float_array_ref(fe, k))
-                q: int = 3
-                while q < 9:
-                    head = head + "," + py_list_ref(p, q)
-                    q = q + 1
-                tail: str = py_list_ref(p, 9)
-                q = 10
-                while q < np_:
-                    tail = tail + "," + py_list_ref(p, q)
-                    q = q + 1
-                out = py_list_append(out, head + "," + tail)
+                n0: int = py_list_length(out)
+                out = emit_one(p, float_array_ref(fs, k), float_array_ref(fe, k), out)
+                nsp = nsp + py_list_length(out) - n0 - 1
                 k = k + 1
         i = i + 1
 
@@ -611,7 +881,9 @@ def retime(ass: str, wav: str, dry: int) -> int:
     fp = file_open(ass, "w")
     file_write(fp, res)
     file_close(fp)
-    print("已写回 " + ass + "（" + string_of_int(k) + " 段）")
+    if nsp > 0:
+        print("  长段拆分 +" + string_of_int(nsp) + " 段")
+    print("已写回 " + ass + "（" + string_of_int(py_list_length(out)) + " 行）")
     return 0
 
 
