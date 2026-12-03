@@ -22,11 +22,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${NAS_WORKDIR:-$HOME/nas}"
 mkdir -p "$WORK"
 
-# --- 读取 NAS 凭据 ---
-if [ -f "$HOME/.env" ]; then set -a; . "$HOME/.env"; set +a; fi
-: "${WEBDAV_URL:?缺少 WEBDAV_URL（见 ~/.env）}"
-: "${WEBDAV_USER:?缺少 WEBDAV_USER（见 ~/.env）}"
-: "${WEBDAV_PASS:?缺少 WEBDAV_PASS（见 ~/.env）}"
+# --- NAS 路径/回传工具库（与 subtitle.sh / dub 共用一份实现） ---
+. "$HERE/nas_put.sh"
+nas_load_creds
 
 # --- 参数 ---
 src="${1:?用法: nas_subtitle.sh <dav://host:port/路径/video.mp4> [--lang=zh] [--no-vlc] [--offset=秒] [--dry-run]}"
@@ -42,41 +40,9 @@ for a in "$@"; do
 done
 
 # --- 解析输入（只给 NAS 完整路径即可；也支持 dav:// / http:// / host:port/path） ---
-rest="${src#dav://}"; rest="${rest#http://}"; rest="${rest#https://}"
-if [ "${rest#/}" = "$rest" ]; then
-  hostport="${rest%%/*}"                       # 形如 host:port/path
-  path="/${rest#*/}"
-else
-  hostport="${WEBDAV_URL#http://}"; hostport="${hostport#https://}"; hostport="${hostport%%/*}"
-  path="$rest"                                 # 纯路径 /sata11-.../video.mp4
-fi
-
-# URL 百分号编码（纯 bash，不依赖 python）：$1=字符串 $2=额外保留字符
-urlenc() {
-  local s=$1 keep=${2-} out= c i
-  local LC_ALL=C                       # 按字节处理，多字节 UTF-8 逐字节转义
-  for (( i = 0; i < ${#s}; i++ )); do
-    c=${s:i:1}
-    case $c in
-      [A-Za-z0-9.~_-]) out+=$c ;;
-      *) case $keep in
-           *"$c"*) out+=$c ;;
-           *) printf -v c '%%%02X' "'$c"; out+=$c ;;
-         esac ;;
-    esac
-  done
-  printf '%s' "$out"
-}
-enc()      { urlenc "$1" ""; }        # 用户名/密码：斜杠也要转义
-enc_path() { urlenc "$1" "/"; }       # 路径：保留目录分隔符
-
-EPATH="$(enc_path "$path")"
-DIRU="${EPATH%/*}/"                       # 视频所在目录（用于回传字幕）
-base="$(basename "$path")"; base="${base%.*}"   # 去扩展名，用于本地文件名
-
-PLAIN="http://${hostport}${EPATH}"                                    # 明文 URL
-AUTH="http://$(enc "$WEBDAV_USER"):$(enc "$WEBDAV_PASS")@${hostport}${EPATH}"   # 带凭据（流式/下载）
-PUTURL="http://${hostport}${DIRU}${base}.ass"                         # 字幕回传目标
+nas_parse "$src"
+base="$(nas_name_raw)"                  # 去扩展名，用于本地文件名
+PUTURL="http://${HOSTPORT}$(nas_dir_epath)${base}.ass"   # 字幕回传目标（同目录同名）
 
 echo "源   : $src"
 echo "基准 : $base   (工作目录 $WORK)"
@@ -93,7 +59,7 @@ if [ -s "$wav" ]; then
 else
   echo ">>> [1/4] 抽音轨（仅拉音频，不下载整包）..."
   t0=$(date +%s)
-  ffmpeg -nostdin -v warning -i "$AUTH" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$wav"
+  ffmpeg -nostdin -v warning -i "$AUTH" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$wav" 2> >(nas_redact >&2)
   echo "    抽音轨用时 $(( $(date +%s) - t0 ))s  ($(du -h "$wav" | cut -f1))"
 fi
 
@@ -106,8 +72,7 @@ ass="$WORK/$base.ass"
 
 # --- ④ 回传 NAS 同目录同名（VLC 打开原视频即自动加载） ---
 echo ">>> [4/4] 回传字幕到 NAS..."
-code="$(curl -s -T "$ass" -u "$WEBDAV_USER:$WEBDAV_PASS" "$PUTURL" -o /dev/null -w '%{http_code}')"
-echo "    PUT -> HTTP $code"
+nas_put "$ass" "$src" || { echo "  ! 回传失败（HTTP 非 2xx），字幕仍在 $ass" >&2; }
 
 # --- 流式打开 VLC 播放 ---
 if [ "$OPEN_VLC" = 1 ]; then

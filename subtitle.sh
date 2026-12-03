@@ -7,15 +7,18 @@
 #   bash subtitle.sh --offset=0.3 视频.mp4
 #   bash subtitle.sh --lang=ja 视频.mp4  # 指定目标语言（默认 zh）
 #   bash subtitle.sh --no-retime 视频.mp4  # 跳过时间轴校正
+#   bash subtitle.sh dav://192.168.1.53:5005/sata11-…/E01.mkv   # 直接吃 NAS（不下载视频）
 #
 # 步骤: ① ffmpeg 抽取音频(<名字>.wav，16k 单声道无损，体积小、便于复用)
 #       ② transcribe 生成 <名字>_<语言>.ass   ③ translate 生成双语 <名字>.ass
 #       ④ retime 用音频能量校正每段起止（ass_retime，--no-retime 可关）
 # 结果: <名字>_<语言>.ass（原文）+ <名字>.ass（双语，与视频同名 → VLC 打开视频自动加载）
+# NAS 输入：视频只在 HTTP Range 流上读，本地只留 .wav/.ass；成品字幕 PUT 回视频同目录（nas_put.sh）
 # 依赖 StaticPy 的部分用绝对路径（/opt/StaticPy）；翻译需 llama.cpp 服务（未启动则自动拉起）。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/nas_put.sh"                     # NAS 路径解析 + 字幕回传
 LLM_HOST_URL="${LLM_HOST:-http://127.0.0.1:8080/v1}"
 
 offset=""
@@ -69,17 +72,33 @@ is_video() {
 
 t0=$(date +%s)
 for v in "${files[@]}"; do
-  base="${v%.*}"                          # 去掉扩展名（末个 . 之后）
-  [ "$base" = "$v" ] && base="$v"         # 无扩展名
+  nas_src=""                              # 非空 = 输入在 NAS 上，成品要回传
+  case "$v" in
+    dav://*|http://*|https://*)
+      nas_load_creds
+      nas_parse "$v"
+      nas_src="$v"
+      workdir="${NAS_WORKDIR:-$HOME/nas}"; mkdir -p "$workdir"
+      base="$workdir/$(nas_name_raw)"      # 本地只落 wav/ass，视频不下载
+      v_in="$AUTH"
+      echo ">>> NAS 输入：视频仅流式读取，本地工作文件 $base.*"
+      ;;
+    *)
+      base="${v%.*}"                       # 去掉扩展名（末个 . 之后）
+      [ "$base" = "$v" ] && base="$v"      # 无扩展名
+      v_in="$v"
+      ;;
+  esac
 
   # ① 抽取音频（16k 单声道 WAV，无损、解码快；体积远小于视频）
-  if is_video "$v"; then
+  if [ -n "$nas_src" ] || is_video "$v"; then
     audio="${base}.wav"
     if [ -f "$audio" ]; then
       echo ">>> [1/4] 已存在音频: $audio"
     else
       echo ">>> [1/4] 抽取音频: $v -> $audio"
-      ffmpeg -nostdin -v error -y -i "$v" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$audio"
+      ffmpeg -nostdin -v error -y -i "$v_in" -vn -ac 1 -ar 16000 -c:a pcm_s16le "$audio" \
+        2> >(nas_redact >&2)
       echo "        音频大小: $(du -h "$audio" | cut -f1)"
     fi
   else
@@ -114,6 +133,12 @@ for v in "${files[@]}"; do
   if [ "$retime" = 1 ] && [ -f "${base}.ass" ] && [ "${audio##*.}" = "wav" ] && [ "${base}.ass" != "$src" ]; then
     echo ">>> [4/4] retime: ${base}.ass"
     bash "$HERE/ass_retime.sh" "${base}.ass" "$audio" || echo "  ! retime 失败，时间轴保留原样"
+  fi
+
+  # ⑤ NAS 输入：双语字幕回传视频同目录（VLC 打开原视频自动加载）
+  if [ -n "$nas_src" ] && [ -s "${base}.ass" ]; then
+    echo ">>> [5/5] 回传字幕到 NAS 同目录"
+    nas_put "${base}.ass" "$nas_src" || echo "  ! 回传失败，字幕仍在 ${base}.ass" >&2
   fi
 done
 echo "完成，用时 $(( $(date +%s) - t0 ))s"

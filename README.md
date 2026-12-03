@@ -27,6 +27,9 @@ bash nas_subtitle.sh "/sata11-18072858035/某电影/S01/E01.mkv"
 
 # 只出字幕，不打开播放器
 bash nas_subtitle.sh "/sata11-.../E01.mkv" --no-vlc
+
+# 也可以直接把 NAS URL 喂给 subtitle.sh（视频同样不下载，成品字幕自动回传同目录）
+bash subtitle.sh "dav://192.168.1.53:5005/sata11-18072858035/某剧/S01/E01.mkv"
 ```
 
 产出（与视频同目录 / 同名，VLC 打开视频自动加载）：
@@ -47,6 +50,7 @@ bash nas_subtitle.sh "/sata11-.../E01.mkv" --no-vlc
 | ② | `transcribe`（Whisper large-v3，源语言自动检测） | `视频名_<src>.ass` |
 | ③ | `translate`（Hunyuan-MT，本地 llama.cpp 服务） | `视频名.ass`（双语） |
 | ④ | `ass_retime`（音频能量重定时，`--no-retime` 可关） | 原地校正 ③ 的时间轴 |
+| ⑤ | 仅 NAS 输入：`nas_put` 把成品字幕 **PUT 回视频同目录** | `视频名.ass` 落回 NAS |
 
 要点：
 
@@ -62,6 +66,7 @@ bash nas_subtitle.sh "/sata11-.../E01.mkv" --no-vlc
 | `--src-lang=xx` | 强制源语言，跳过自动检测（如日语被误判成英语时） |
 | `--offset=0.3` | 转写时间偏移校正（秒） |
 | `--no-retime` | 跳过第 ④ 步时间轴校正 |
+| `dav://…`/`http(s)://…`/NAS 路径 | 参数本身就是 NAS 视频：视频只走 HTTP Range 流式读，**不下载**；本地只留 `.wav`/`.ass`（`NAS_WORKDIR`，默认 `~/nas`），成品字幕自动回传原目录 |
 
 ### 分步执行（想人工校对原文时）
 
@@ -101,26 +106,26 @@ bash nas_subtitle.sh "/sata11-18072858035/某剧/S01/E01.mkv" --no-vlc
 | `--no-vlc` | 只生成并回传字幕，不播 |
 | `--dry-run` | 只解析 URL，不实际处理 |
 
-### 手工等价写法
+### 手工等价写法（`nas_put.sh` 是可 source 的库）
 
 ```bash
-set -a; . ~/.env; set +a
+. ./nas_put.sh                      # 提供 nas_load_creds / nas_parse / nas_put / nas_redact
+nas_load_creds                      # 读 ~/.env 的 WEBDAV_URL/USER/PASS
 P='/sata11-18072858035/.../video.mkv'
+nas_parse "$P"                      # 导出 HOSTPORT RPATH EPATH PLAIN AUTH（含凭据的播放 URL）
 
-# URL 百分号编码（纯 bash，按字节；$2 是要保留的字符）
-urlenc() { local s=$1 keep=${2-} out= c i; local LC_ALL=C
-  for (( i=0; i<${#s}; i++ )); do c=${s:i:1}
-    case $c in [A-Za-z0-9.~_-]) out+=$c ;;
-      *) case $keep in *"$c"*) out+=$c ;; *) printf -v c '%%%02X' "'$c"; out+=$c ;; esac ;;
-    esac; done; printf '%s' "$out"; }
+ffmpeg -i "$AUTH" -vn -ac 1 -ar 16000 -c:a pcm_s16le video.wav 2> >(nas_redact >&2)  # ①
+bash subtitle.sh video.wav                                                          # ② ③ ④
+nas_put video.ass "$P"              # ⑤ 字幕 PUT 回视频同目录（打印 HTTP 码）
+```
 
-EP=$(urlenc "$P" "/")
-URL="http://$WEBDAV_USER:$WEBDAV_PASS@${WEBDAV_URL#http://}$EP"
-PUT="http://${WEBDAV_URL#http://}${EP%/*}/$(basename "$P" | sed 's/\.[^.]*$//').ass"
+命令行直接用：
 
-ffmpeg -i "$URL" -vn -ac 1 -ar 16000 -c:a pcm_s16le video.wav   # ①
-bash subtitle.sh video.wav                                     # ② ③ ④
-curl -T video.ass -u "$WEBDAV_USER:$WEBDAV_PASS" "$PUT"
+```bash
+bash nas_put.sh 字幕.ass /sata11-…/S01/E01.mkv     # → 同目录 E01.ass
+bash nas_put.sh 字幕.ass /sata11-…/S01/            # 目录 → 用本地文件名
+bash nas_put.sh 字幕.ass /sata11-…/S01/E01.mkv --name=E01.zh.ass
+bash nas_put.sh 字幕.ass <目标> --dry-run          # 只打印目标路径（不含凭据）
 ```
 
 ---
@@ -268,6 +273,7 @@ bash start_server.sh
 ```
 my-trans/
 ├── subtitle.sh             # 一步：本地视频 → 抽音频 → 转写 → 翻译 → 重定时 → 双语 ASS
+├── nas_put.sh              # NAS 路径库 + 回传 CLI：编码/凭据/解析/PUT/脱敏（各入口共用）
 ├── nas_subtitle.sh         # 一步：NAS 视频 → 只抽音轨 → 同上 → 回传 NAS → VLC 播放
 ├── transcribe.sh           # 运行 transcribe（设置 LD_LIBRARY_PATH）
 ├── translate.sh            # 运行 translate（扫目录 / 按参数批量）
@@ -314,7 +320,7 @@ bash build.sh
 - llama.cpp 服务端 + Hunyuan-MT GGUF 模型
 
 运行时**完全不依赖 Python**：三个入口都是 StaticPy 编译的 ELF，URL 百分号编码也用纯 bash 实现
-（`nas_subtitle.sh` 里的 `urlenc`）。
+（`nas_put.sh` 里的 `urlenc`）。
 
 ---
 
