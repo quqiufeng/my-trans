@@ -795,6 +795,63 @@ bool WantsCjkTarget(const std::string& target) {
          t.find("zh") != std::string::npos || t.find("中") != std::string::npos;
 }
 
+// 原文没有括号，译文里却冒出的括注 —— 模型自己加的，不是原文有的。
+// 两种都该剪：英文原名回显（Kid Rock（Kid Rock）是我见过最穷的人）、
+// 以及备注（（此处“that’s…”后内容似乎被省略了））。括号里若有中文解释
+// （（一种特定的撒旦主义派别））就先留着，删了会丢信息。
+bool HasParenChar(const std::string& s) {
+  return s.find("（") != std::string::npos || s.find('(') != std::string::npos ||
+         s.find("【") != std::string::npos || s.find('[') != std::string::npos;
+}
+
+bool NoteBracketInner(const std::string& inner) {
+  if (!HasCjk(inner)) return true;          // 纯英文回显，删
+  static const char* marks[] = {"此处", "原文", "似乎", "省略", "截断", "无法确定",
+                                "注：", "译注", "抱歉", "不确定", "漏掉", "缺失",
+                                "难以判断", "内容不全"};
+  for (const char* m : marks)
+    if (inner.find(m) != std::string::npos) return true;
+  return false;
+}
+
+std::string StripStrayNotes(const std::string& src, std::string t) {
+  if (t.empty() || HasParenChar(src)) return t;     // 原文自有括号 → 不碰
+  std::vector<std::string> ch = Utf8Split(t);
+  std::vector<std::string> keep;
+  bool cut = false;
+  for (size_t i = 0; i < ch.size(); ++i) {
+    unsigned int c = Utf8Decode(ch[i]);
+    bool open_full = (c == 0xFF08), open_ascii = (c == '(');
+    if (!open_full && !open_ascii) { keep.push_back(ch[i]); continue; }
+    unsigned int close_c = open_full ? 0xFF09 : ')';
+    size_t j = i + 1;
+    for (; j < ch.size(); ++j)
+      if (Utf8Decode(ch[j]) == close_c) break;
+    if (j >= ch.size()) { keep.push_back(ch[i]); continue; }   // 没有配对，原样留
+    std::string inner;
+    for (size_t k = i + 1; k < j; ++k) inner += ch[k];
+    if (!NoteBracketInner(inner)) {                            // 有信息量：留着
+      for (size_t k = i; k <= j; ++k) keep.push_back(ch[k]);
+    } else {
+      cut = true;                                              // 备注/回显：连括号一起剪
+    }
+    i = j;
+  }
+  if (!cut) return t;
+  std::string r;
+  for (const auto& x : keep) r += x;
+  for (auto& pair : {std::pair<const char*, const char*>("，，", "，"),
+                     {"。。", "。"}, {"，。", "。"}, {"、，", "，"},
+                     {"  ", " "}, {"，,", "，"}}) {
+    for (;;) {
+      size_t p = r.find(pair.first);
+      if (p == std::string::npos) break;
+      r.replace(p, std::strlen(pair.first), pair.second);
+    }
+  }
+  return Trim(r);
+}
+
 // 译文质量兜底：空、只有标点、原文回显、源文有英文却译出零汉字 —— 都算没译好。
 // 这些行以前会原样带译文（如 "now!" → "！"、"Repeat that in English." →
 // "Please repeat that in English."），现在退回重译，仍不行就只保留原文。
@@ -1121,7 +1178,7 @@ bool TranslateBatchOnce(const std::vector<std::string>& srcs,
   for (int i = 0; i < n; ++i) {
     auto it = by_id.find(i + 1);
     if (it == by_id.end()) return false;
-    const std::string& t = it->second;
+    std::string t = StripStrayNotes(srcs[i], it->second);
     if (BadTranslation(srcs[i], t, target_name)) return false;
     if (t.find("}]}") != std::string::npos || t.find("{\"id\"") != std::string::npos ||
         t.find("\"text\"") != std::string::npos || t.find("\"translations\"") != std::string::npos)
@@ -1147,9 +1204,9 @@ void PushContext(const std::string& s) {
 // （EmitRow 对空译文只输出原文，不会留下半截鬼话）。
 std::string TranslateOneChecked(const std::string& text, const std::string& target_name) {
   if (text.empty()) return "";
-  std::string t = TranslateOne(text, target_name, 0.0);
+  std::string t = StripStrayNotes(text, TranslateOne(text, target_name, 0.0));
   if (!BadTranslation(text, t, target_name)) return t;
-  std::string t2 = TranslateOne(text, target_name, 0.3);
+  std::string t2 = StripStrayNotes(text, TranslateOne(text, target_name, 0.3));
   if (!BadTranslation(text, t2, target_name)) return t2;
   return "";
 }
