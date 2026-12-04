@@ -566,19 +566,92 @@ int CellsOfStr(const std::string& s) {
   return c;
 }
 
-// 单行 → 若干行：行数按宽度算（内容长就多一行，最多 max_lines 行），
-// 切点沿用 SplitByWeights（优先句末标点 > 句读标点 > 空格，尽量均分）。
+// 折行：等分成 k 片，且每片的显示宽度不越过 max_cells。
+// 切点偏好与 SplitByWeights 一致（按字序位置贴近目标、句末标点优先），
+// 只多加两条硬约束：不超宽、尽量不在括号/引号里开刀。
+// 原来的毛病是「贴标点」会把某行撑到 66 cells（cn_max=60 也照出），
+// 以及在 “Levian Satanist”（一 | 种特定的…） 这种括号中间断开。
+std::vector<std::string> SplitCapped(const std::string& text, int k, int max_cells,
+                                    int max_lines) {
+  std::vector<std::string> chars = Utf8Split(text), out;
+  int L = (int)chars.size();
+  if (k <= 1 || L == 0) { out.push_back(Trim(text)); return out; }
+  std::vector<int> cum((size_t)L + 1, 0);   // cum[i] = 前 i 个字占的 cells
+  for (int i = 0; i < L; ++i) cum[i + 1] = cum[i] + CellOf(chars[i]);
+
+  std::vector<int> cand, depth_at;          // 合法缝 + 该处括号深度
+  int depth = 0;
+  for (int p = 1; p < L; ++p) {
+    unsigned int a = Utf8Decode(chars[p - 1]), b = Utf8Decode(chars[p]);
+    if (IsOpening(a) && !IsClosing(a)) ++depth;
+    else if (IsClosing(a) && depth > 0) --depth;
+    if (AllowedBreak(a, b)) { cand.push_back(p); depth_at.push_back(depth); }
+  }
+
+  std::vector<int> cuts;
+  for (int i = 0; i < k - 1; ++i) {
+    double target = (double)L * (double)(i + 1) / (double)k;
+    int lo = cuts.empty() ? 1 : cuts.back() + 1;
+    int hi = L - (k - 1 - i);
+    if (hi < lo) hi = lo;
+    int width_hi = lo;                      // 本行最多装到这儿（宽度上限）
+    while (width_hi < L && cum[width_hi + 1] - cum[lo] <= max_cells) ++width_hi;
+    int limit = std::min(hi, width_hi);
+    // 剩下那截也得塞得进后面几行，否则最后一行照样超宽
+    int tail_min = lo;
+    while (tail_min < L && cum[L] - cum[tail_min] > max_cells * (k - 1 - i)) ++tail_min;
+    int floor_pos = std::min(tail_min, limit);   // 实在挤不下就以 limit 为准
+    if (floor_pos > lo) lo = floor_pos;
+    int best = -1;
+    for (int pass = 0; pass < 3 && best < 0; ++pass) {
+      double best_cost = 1e18;
+      for (size_t ci = 0; ci < cand.size(); ++ci) {
+        int c = cand[ci];
+        if (c < lo) continue;
+        if (c > limit) break;
+        if (pass == 0 && depth_at[ci] > 0) continue;   // 先躲开括号内部
+        unsigned int prev = Utf8Decode(chars[c - 1]);
+        double cost = std::fabs((double)c - target);
+        if (IsTerminal(prev)) cost -= 6.0;             // 优先句末标点
+        else if (IsClausePunct(prev)) cost -= 3.0;
+        if (pass == 2) cost = (double)(limit - c);     // 兜底：越靠后越好
+        if (cost < best_cost) { best_cost = cost; best = c; }
+      }
+    }
+    if (best < 0) best = std::max(lo, limit);          // 一个合法缝都没有：硬切
+    cuts.push_back(best);
+  }
+  int prev = 0;
+  for (int i = 0; i < k; ++i) {
+    int end = (i < k - 1) ? cuts[i] : L;
+    std::string piece;
+    for (int j = prev; j < end; ++j) piece += chars[j];
+    out.push_back(Trim(piece));
+    prev = end;
+  }
+  (void)max_lines;
+  return out;
+}
+
+// 单行 → 若干行：行数按总宽度算（最多 max_lines 行，再多宁可略挤），
+// 每行宽度不越过 max_cells。行数够但仍有行超宽（被括号/长词卡住）时，
+// 加一行再试，最多到 max_lines。
 std::vector<std::string> WrapOneLine(const std::string& line, int max_cells,
                                      int max_lines) {
   if (max_cells < 8) max_cells = 8;
   if (max_lines < 1) max_lines = 1;
   int cells = CellsOfStr(line);
+  if (cells <= max_cells) return std::vector<std::string>(1, line);
   int k = (cells + max_cells - 1) / max_cells;
   if (k < 1) k = 1;
   if (k > max_lines) k = max_lines;   // 再多宁可略挤，别再往上堆
-  if (k == 1) return std::vector<std::string>(1, line);
-  std::vector<size_t> w((size_t)k, 1);   // 等分
-  return SplitByWeights(line, w);
+  for (int t = k; t <= max_lines; ++t) {
+    std::vector<std::string> v = SplitCapped(line, t, max_cells, max_lines);
+    bool ok = true;
+    for (const auto& p : v) if (CellsOfStr(p) > max_cells) ok = false;
+    if (ok) return v;
+  }
+  return SplitCapped(line, k, max_cells, max_lines);
 }
 
 // 拼接两行：拉丁字母/数字之间补一个空格，中日韩直接贴。
