@@ -560,31 +560,139 @@ std::vector<std::string> SplitLiteralN(const std::string& text) {
   return out;
 }
 
-// 单行 → 若干行：行数按宽度算（内容长就多一行，最多 3 行），
+int CellsOfStr(const std::string& s) {
+  int c = 0;
+  for (const auto& ch : Utf8Split(s)) c += CellOf(ch);
+  return c;
+}
+
+// 单行 → 若干行：行数按宽度算（内容长就多一行，最多 max_lines 行），
 // 切点沿用 SplitByWeights（优先句末标点 > 句读标点 > 空格，尽量均分）。
-std::vector<std::string> WrapOneLine(const std::string& line, int max_cells) {
-  int cells = 0;
-  for (const auto& ch : Utf8Split(line)) cells += CellOf(ch);
+std::vector<std::string> WrapOneLine(const std::string& line, int max_cells,
+                                     int max_lines) {
+  if (max_cells < 8) max_cells = 8;
+  if (max_lines < 1) max_lines = 1;
+  int cells = CellsOfStr(line);
   int k = (cells + max_cells - 1) / max_cells;
   if (k < 1) k = 1;
-  if (k > 3) k = 3;              // 三行还装不下就让它略挤，别再往上堆
+  if (k > max_lines) k = max_lines;   // 再多宁可略挤，别再往上堆
   if (k == 1) return std::vector<std::string>(1, line);
   std::vector<size_t> w((size_t)k, 1);   // 等分
   return SplitByWeights(line, w);
 }
 
+// 拼接两行：拉丁字母/数字之间补一个空格，中日韩直接贴。
+std::string JoinTwo(const std::string& a, const std::string& b) {
+  if (a.empty()) return b;
+  if (b.empty()) return a;
+  std::vector<std::string> ca = Utf8Split(a), cb = Utf8Split(b);
+  unsigned int la = Utf8Decode(ca.back()), fb = Utf8Decode(cb.front());
+  bool space = IsWordChar(la) && IsWordChar(fb);
+  return space ? a + " " + b : a + b;
+}
+
+// 合并两条字幕时用：吃掉前一条尾部的字面 \\N / 空白、后一条头部的空白，
+// 否则中缝会留下 "\\N " 变成渲染时的空行和行首空格。
+std::string JoinCueText(const std::string& a, const std::string& b) {
+  std::string x = a, y = b;
+  for (;;) {
+    if (x.size() >= 2 && (x.compare(x.size() - 2, 2, "\\N") == 0 ||
+                          x.compare(x.size() - 2, 2, "\\n") == 0)) {
+      x.erase(x.size() - 2);
+      continue;
+    }
+    std::vector<std::string> ch = Utf8Split(x);
+    if (ch.empty()) break;
+    if (IsSpace(Utf8Decode(ch.back()))) {
+      x.erase(x.size() - ch.back().size());
+      continue;
+    }
+    break;
+  }
+  for (;;) {
+    if (y.size() >= 2 && (y.compare(0, 2, "\\N") == 0 || y.compare(0, 2, "\\n") == 0)) {
+      y.erase(0, 2);
+      continue;
+    }
+    std::vector<std::string> ch = Utf8Split(y);
+    if (ch.empty()) break;
+    if (IsSpace(Utf8Decode(ch.front()))) {
+      y.erase(0, ch.front().size());
+      continue;
+    }
+    break;
+  }
+  return JoinTwo(x, y);
+}
+
+// 合并两条字幕时，输出用的 prefix 也要跟着改：时间取 a 的起、b 的止，
+// 其余字段（层/样式/边距）用 b 的。只改 r.start/r.end 是不够的 —— 真正写进
+// ASS 的是 prefix 里那份时间。
+std::string MergePrefix(const std::string& pa, const std::string& pb) {
+  std::vector<std::string> fa = SplitN(pa, ',', 12), fb = SplitN(pb, ',', 12);
+  if (fa.size() < 4 || fb.size() < 4) return pb;
+  std::string out = fa[0] + "," + fa[1] + "," + fb[2];
+  for (size_t i = 3; i < fb.size(); ++i) out += "," + fb[i];
+  return out;
+}
+
+std::string JoinAll(const std::vector<std::string>& v) {
+  std::string r;
+  for (size_t i = 0; i < v.size(); ++i) r = i ? JoinTwo(r, v[i]) : v[i];
+  return r;
+}
+
+// 折完再并：一行只剩五六个字，既浪费屏又断气，能并回邻行就并。
+// 条件：至少一侧低于 min_cells，且并起来不超过 max_cells。
+std::vector<std::string> MergeShortLines(std::vector<std::string> v,
+                                         int max_cells, int min_cells,
+                                         int max_lines) {
+  if (min_cells > 0 && max_lines > 1) {
+    bool changed = true;
+    while (changed && (int)v.size() > 1) {
+      changed = false;
+      for (size_t i = 0; i + 1 < v.size(); ++i) {
+        int a = CellsOfStr(v[i]), b = CellsOfStr(v[i + 1]);
+        if (a >= min_cells && b >= min_cells) continue;
+        std::string j = JoinTwo(v[i], v[i + 1]);
+        if (CellsOfStr(j) > max_cells) continue;
+        v[i] = j;
+        v.erase(v.begin() + (long)i + 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  // 行数仍超上限（Whisper 自带 \N 会叠）：整段合起来重新均分，而不是硬并成一条。
+  if (max_lines > 0 && (int)v.size() > max_lines) {
+    std::string all = JoinAll(v);
+    int total = CellsOfStr(all);
+    int per = (total + max_lines - 1) / max_lines;
+    if (per < max_cells) per = max_cells;
+    return WrapOneLine(all, per, max_lines);
+  }
+  return v;
+}
+
 // 中文行按「cells」算（一个汉字 2）；英文行按字符算。
-std::string WrapAssText(const std::string& text) {
-  int cn_max = EnvInt("SUB_WRAP_CN", 44);   // 22 个汉字
-  int en_max = EnvInt("SUB_WRAP_EN", 52);   // 52 个字符
+// SUB_WRAP_MIN_* 是「太短」的门槛，默认取上限的 45%，折完并回邻行。
+std::string WrapAssText(const std::string& text, int max_lines = 0) {
+  int cn_max = EnvInt("SUB_WRAP_CN", 60);   // 30 个汉字，约占屏 73%
+  int en_max = EnvInt("SUB_WRAP_EN", 66);   // 66 个字符，约占屏 80%
+  int cn_min = EnvInt("SUB_WRAP_MIN_CN", cn_max * 45 / 100);
+  int en_min = EnvInt("SUB_WRAP_MIN_EN", en_max * 45 / 100);
+  if (max_lines <= 0) max_lines = EnvInt("SUB_WRAP_MAXLINES", 3);   // 单语上限
   std::vector<std::string> lines = SplitLiteralN(text);
   std::vector<std::string> out;
   for (size_t i = 0; i < lines.size(); ++i) {
-    int maxc = HasCjk(lines[i]) ? cn_max : en_max;
-    std::vector<std::string> w = WrapOneLine(lines[i], maxc);
+    if (lines[i].empty()) continue;
+    std::vector<std::string> w = WrapOneLine(lines[i], cn_max, max_lines);
     for (size_t j = 0; j < w.size(); ++j)
       if (!w[j].empty()) out.push_back(w[j]);
   }
+  bool cjk = HasCjk(text);
+  out = MergeShortLines(out, cjk ? cn_max : en_max, cjk ? cn_min : en_min,
+                        max_lines);
   std::string r;
   for (size_t i = 0; i < out.size(); ++i) {
     if (i) r += "\\N";
@@ -594,8 +702,13 @@ std::string WrapAssText(const std::string& text) {
 }
 
 void EmitRow(const DialogueRow& r, const std::string& trans, std::string& events) {
-  std::string orig = WrapAssText(r.original);
-  if (trans.empty() || trans == r.src)
+  bool dual = !(trans.empty() || trans == r.src);
+  // 双语时原文只是参照，压到 2 行（最多 2+3=5 行里中文占大头），
+  // 单语才有资格吃满 3 行。
+  int orig_lines = dual ? EnvInt("SUB_WRAP_MAXLINES_ORIG", 2)
+                        : EnvInt("SUB_WRAP_MAXLINES", 3);
+  std::string orig = WrapAssText(r.original, orig_lines);
+  if (!dual)
     events += r.prefix + orig + "\n";
   else
     events += r.prefix + orig + "\\N" + WrapAssText(trans) + "\n";
@@ -1108,10 +1221,82 @@ int llm_translate_ass(const char* in_ass, const char* out_ass, const char* targe
   int count = 0;
   std::vector<DialogueRow> group;
 
+  // ---- 短条合并：一条字幕只有几个字，闪一下就没了，也没信息量。
+  // 相邻、同角色、间隔很小、并起来仍放得下的两条短条，合成一条（时间取并集）。
+  const bool cue_merge = EnvInt("SUB_CUE_MERGE", 1) != 0;
+  const int cue_min = EnvInt("SUB_CUE_MIN", 20);            // 20 cells ≈ 10 汉字
+  const double cue_gap = EnvDouble("SUB_CUE_MERGE_GAP", 0.25);
+  const int cue_cap_cn = EnvInt("SUB_WRAP_CN", 60);
+  const int cue_cap_en = EnvInt("SUB_WRAP_EN", 66);
+  auto cue_cap = [&](const std::string& s) {
+    return HasCjk(s) ? cue_cap_cn : cue_cap_en;
+  };
+
+  auto merge_rows = [&](DialogueRow& a, const DialogueRow& b) {
+    a.src = JoinCueText(a.src, b.src);
+    a.original = JoinCueText(a.original, b.original);
+    a.prefix = MergePrefix(a.prefix, b.prefix);
+    a.end = b.end;
+  };
+
+  // 「句子没说完」的条也要并：Whisper 常把一句话劈成两三条，
+  // 分开译就会前一条把整句译完、后一条再重复半截（屏幕上结巴一次）。
+  // 并起来不超过两行宽就合，时间取并集。
+  const double cue_gap_cont = EnvDouble("SUB_CUE_MERGE_GAP_CONT", 0.5);
+
+  auto merge_ok = [&](const DialogueRow& a, const DialogueRow& b) {
+    if (!cue_merge || a.actor != b.actor) return false;
+    bool tail = CellsOfStr(a.src) < cue_min;                 // 太短
+    bool open = !EndsSentence(a.src);                        // 句子没说完
+    if (!tail && !open) return false;
+    double gap = b.start - a.end;
+    if (gap >= (open ? std::max(cue_gap, cue_gap_cont) : cue_gap)) return false;
+    // 只并「一又二分之一行」以内：整句话最多占到两条原文行，
+    // 再多就说明这是好几句话拼在一起，不该抢字幕的节奏。
+    return CellsOfStr(JoinTwo(a.src, b.src)) <= cue_cap(a.src) * 3 / 2;
+  };
+
+  // 值得押一手看下一条的：太短、或句子没说完（且还有合并余地）
+  auto open_row = [&](const DialogueRow& r) {
+    if (!cue_merge) return false;
+    if (CellsOfStr(r.src) >= cue_cap(r.src) * 3 / 2) return false;
+    return CellsOfStr(r.src) < cue_min || !EndsSentence(r.src);
+  };
+
+  bool has_pend = false;
+  DialogueRow pend;
+
   auto flush = [&]() {
+    if (has_pend) {
+      DialogueRow p = pend;
+      has_pend = false;
+      group.push_back(p);
+    }
     if (group.empty()) return;
+    // 收尾的短条/断句没有下家可并，就并回上一条
+    if (group.size() >= 2) {
+      DialogueRow& last = group.back();
+      DialogueRow& prev = group[group.size() - 2];
+      if (merge_ok(prev, last)) {
+        merge_rows(prev, last);
+        group.pop_back();
+      }
+    }
     ProcessGroup(group, target_name, events, count, 0);
     group.clear();
+  };
+
+  auto push_row = [&](const DialogueRow& r) {
+    if (!group.empty()) {
+      const DialogueRow& p = group.back();
+      bool boundary = p.actor != r.actor || (r.start - p.end) >= pause_sec ||
+                      EndsSentence(p.src) || (int)group.size() >= max_lines;
+      if (boundary) flush();
+    }
+    group.push_back(r);
+    size_t gl = 0;
+    for (const auto& x : group) gl += Utf8Split(x.src).size();
+    if ((int)gl >= max_chars) flush();
   };
 
   for (size_t i = events_start + 2; i < lines.size(); ++i) {
@@ -1143,17 +1328,28 @@ int llm_translate_ass(const char* in_ass, const char* out_ass, const char* targe
       continue;
     }
 
-    if (!group.empty()) {
-      const DialogueRow& p = group.back();
-      bool boundary = p.actor != r.actor || (r.start - p.end) >= pause_sec ||
-                      EndsSentence(p.src) || (int)group.size() >= max_lines;
-      if (boundary) flush();
+    // 上一条（短条或句子没说完）还押着：能并就并进来（时间取并集），
+    // 并完仍然「没说完」就接着押，不能并就先放走
+    if (has_pend) {
+      DialogueRow p = pend;
+      has_pend = false;
+      if (merge_ok(p, r)) {
+        r.start = p.start;
+        r.src = JoinCueText(p.src, r.src);
+        r.original = JoinCueText(p.original, r.original);
+        r.prefix = MergePrefix(p.prefix, r.prefix);
+        push_row(r);            // 只并一条，别把整段话都吞进来
+        continue;
+      }
+      push_row(p);
     }
-    group.push_back(r);
 
-    size_t gl = 0;
-    for (const auto& x : group) gl += Utf8Split(x.src).size();
-    if ((int)gl >= max_chars) flush();
+    if (open_row(r)) {  // 太短或句子未完：押一手，看下一条
+      pend = r;
+      has_pend = true;
+      continue;
+    }
+    push_row(r);
   }
   flush();
 
